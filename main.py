@@ -9,24 +9,49 @@ load_dotenv()
 
 app = FastAPI(title="Study Planner AI Backend")
 
-# ── Helper: Initialize Gemini client (new google.genai SDK) ────────────────
-def _get_gemini_client():
-    """Returns a configured google.genai client, or None if key is not set."""
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key or api_key == "YOUR_GEMINI_API_KEY_HERE":
+# ── Helper: Initialize Groq client ────────────────
+def _get_groq_client():
+    """Returns a configured Groq client, or None if key is not set."""
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key or api_key == "YOUR_GROQ_API_KEY_HERE":
         return None
     try:
-        from google import genai  # New SDK: pip install google-genai
-        client = genai.Client(api_key=api_key)
+        from groq import Groq
+        client = Groq(api_key=api_key)
         return client
     except Exception as e:
-        print(f"Failed to initialize Gemini client: {e}")
+        print(f"Failed to initialize Groq client: {e}")
         return None
 
-MODEL = "gemini-2.0-flash"  # Current supported model
+MODEL = "llama-3.3-70b-versatile"
+VISION_MODEL = "llama-3.2-90b-vision-preview"
 
 
 # ── Request Models ─────────────────────────────────────────────────────────
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+class ProfileRequest(BaseModel):
+    email: str
+    uname: str
+    age: int
+    phone: str
+    gender: str
+
+class UpdateProfileRequest(BaseModel):
+    old_email: str
+    new_email: str
+    password: str
+    uname: str
+    age: int
+    phone: str
+    gender: str
+
 class ExplainRequest(BaseModel):
     topic_name: str
     subject: str
@@ -44,24 +69,80 @@ class GenerateQuestionRequest(BaseModel):
     board: str
     excluded_questions: list[str] = []
 
+# ── In-Memory Database (Lost on Restart) ──────────────────────────────────
+# users_db maps email -> {"password": "...", "profile": {...}}
+users_db = {}
+
 # ── Routes ─────────────────────────────────────────────────────────────────
 @app.get("/")
 def read_root():
-    return {"message": "Study Planner AI Service Running (google-genai SDK)"}
+    return {"message": "Study Planner AI Service Running"}
+
+@app.post("/signup")
+def signup(req: SignupRequest):
+    if req.email in users_db:
+        return {"success": False, "message": "Email already exists"}
+    users_db[req.email] = {"password": req.password, "profile": None}
+    return {"success": True, "message": "User created successfully"}
+
+@app.post("/login")
+def login(req: LoginRequest):
+    user = users_db.get(req.email)
+    if user and user["password"] == req.password:
+        return {"success": True, "message": "Login successful", "profile": user["profile"]}
+    return {"success": False, "message": "Invalid email or password"}
+
+@app.post("/profile")
+def setup_profile(req: ProfileRequest):
+    if req.email not in users_db:
+        return {"success": False, "message": "User not found"}
+    users_db[req.email]["profile"] = {
+        "uname": req.uname,
+        "age": req.age,
+        "phone": req.phone,
+        "gender": req.gender,
+    }
+    return {"success": True, "message": "Profile updated successfully"}
+
+@app.post("/update_profile")
+def update_profile(req: UpdateProfileRequest):
+    if req.old_email not in users_db:
+        return {"success": False, "message": "User not found"}
+    
+    if req.new_email != req.old_email and req.new_email in users_db:
+        return {"success": False, "message": "New email already in use"}
+    
+    user_data = users_db.pop(req.old_email)
+    
+    user_data["password"] = req.password
+    if user_data["profile"] is None:
+        user_data["profile"] = {}
+        
+    user_data["profile"]["uname"] = req.uname
+    user_data["profile"]["age"] = req.age
+    user_data["profile"]["phone"] = req.phone
+    user_data["profile"]["gender"] = req.gender
+    
+    users_db[req.new_email] = user_data
+    
+    return {"success": True, "message": "Profile updated successfully"}
 
 @app.post("/explain")
 def explain_topic(req: ExplainRequest):
-    client = _get_gemini_client()
+    client = _get_groq_client()
     if client:
         try:
             prompt = (
                 f"Explain the topic '{req.topic_name}' from Punjab Board Class 9/10 "
                 f"{req.subject} syllabus in simple, easy-to-understand bullet points for a student."
             )
-            response = client.models.generate_content(model=MODEL, contents=prompt)
-            return {"explanation": response.text}
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "user", "content": prompt}]
+            )
+            return {"explanation": response.choices[0].message.content}
         except Exception as e:
-            print(f"Gemini explain error: {e}")
+            print(f"Groq explain error: {e}")
 
     # Offline fallback
     return {
@@ -76,18 +157,19 @@ def explain_topic(req: ExplainRequest):
 
 @app.post("/grade_answer")
 def grade_answer(req: GradeAnswerRequest):
-    client = _get_gemini_client()
+    client = _get_groq_client()
     if client:
         try:
             use_vision = not req.ocr_text or req.ocr_text.strip() == ''
 
             if use_vision and req.image_path and os.path.exists(req.image_path):
-                # Feature 5: Desktop — use Gemini Vision to read handwriting directly
+                # Feature 5: Desktop — use Groq Vision to read handwriting directly
                 print(f"Feature 5: Vision grading image at {req.image_path}")
-                from PIL import Image
-                from google.genai import types as genai_types
-                img = Image.open(req.image_path)
-
+                import base64
+                
+                with open(req.image_path, "rb") as image_file:
+                    base64_image = base64.b64encode(image_file.read()).decode('utf-8')
+                    
                 prompt = (
                     "You are grading a student's handwritten exam answer.\n"
                     "Look at the image carefully and grade the handwritten answer out of 10.\n"
@@ -96,10 +178,24 @@ def grade_answer(req: GradeAnswerRequest):
                     "Respond ONLY with valid JSON with exactly two keys: "
                     "'score' (number 0-10) and 'feedback' (string). No markdown."
                 )
-                response = client.models.generate_content(
-                    model=MODEL,
-                    contents=[prompt, img],
-                    config={"response_mime_type": "application/json"}
+                
+                response = client.chat.completions.create(
+                    model=VISION_MODEL,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:image/jpeg;base64,{base64_image}",
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                    response_format={"type": "json_object"}
                 )
             else:
                 # Text-based grading using extracted OCR text
@@ -112,31 +208,30 @@ def grade_answer(req: GradeAnswerRequest):
                     f"Respond ONLY with valid JSON with exactly two keys: "
                     f"'score' (number 0-10) and 'feedback' (string). No markdown."
                 )
-                response = client.models.generate_content(
+                response = client.chat.completions.create(
                     model=MODEL,
-                    contents=prompt,
-                    config={"response_mime_type": "application/json"}
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format={"type": "json_object"}
                 )
 
-            response_text = response.text
+            response_text = response.choices[0].message.content
             try:
-                clean = response_text.replace('```json', '').replace('```', '').strip()
-                data = json.loads(clean)
+                data = json.loads(response_text)
                 return {
                     "score": float(data.get("score", 0.0)),
                     "feedback": data.get("feedback", response_text),
                     "ocr_text": req.ocr_text or "[Vision graded]"
                 }
             except Exception as parse_err:
-                print(f"Failed to parse Gemini grade JSON: {parse_err}")
+                print(f"Failed to parse Groq grade JSON: {parse_err}")
                 return {"score": 0.0, "feedback": response_text, "ocr_text": req.ocr_text or ""}
 
         except Exception as e:
-            print(f"Gemini grade_answer error: {e}")
+            print(f"Groq grade_answer error: {e}")
 
     return {
         "score": 0.0,
-        "feedback": "Backend Error: AI grading failed. Check your GEMINI_API_KEY in .env.",
+        "feedback": "Backend Error: AI grading failed. Check your GROQ_API_KEY in .env.",
         "ocr_text": req.ocr_text or "Handwritten solution detected."
     }
 
@@ -146,7 +241,7 @@ def generate_question(req: GenerateQuestionRequest):
     """Feature 2: AI-Assisted Question Generation.
     Called when the local past_papers pool is insufficient.
     """
-    client = _get_gemini_client()
+    client = _get_groq_client()
     if client:
         try:
             excluded_text = ""
@@ -165,14 +260,14 @@ def generate_question(req: GenerateQuestionRequest):
                 f"'question' (string), 'marks' (integer), 'model_answer' (string). No markdown."
             )
 
-            response = client.models.generate_content(
+            response = client.chat.completions.create(
                 model=MODEL,
-                contents=prompt,
-                config={"response_mime_type": "application/json"}
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"}
             )
 
             try:
-                data = json.loads(response.text.replace('```json', '').replace('```', '').strip())
+                data = json.loads(response.choices[0].message.content)
                 return {
                     "question": data.get("question", ""),
                     "marks": data.get("marks", 5),
@@ -182,9 +277,9 @@ def generate_question(req: GenerateQuestionRequest):
                     "topic_name": req.topic_name,
                 }
             except Exception as parse_err:
-                print(f"Failed to parse Gemini question JSON: {parse_err}")
+                print(f"Failed to parse Groq question JSON: {parse_err}")
         except Exception as e:
-            print(f"Gemini generate_question error: {e}")
+            print(f"Groq generate_question error: {e}")
 
     # Fallback if API not available
     return {
